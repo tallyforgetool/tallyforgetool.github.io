@@ -113,7 +113,40 @@
              priceAtTarget: targetCap > 0 && noi > 0 ? noi / targetCap : null };
   }
 
-  const api = { num, blank, drawdown, consistency, positionSize, costROI, expectedGuests, weddingCost, weddingBudget, mortgagePayment, yearOneSplit, rentalCashFlow, capRate };
+  // ---------- More wedding / rental calculators ----------
+  // Alcohol: drinks = guests x drinkers% x (first hour + extra hours x per hour) (+ optional toast). Bottles rounded up.
+  function weddingAlcohol(p) {
+    const { guests, drinkerPct, hours, firstHour, perHour, beerPct, winePct, liquorPct, toast } = p;
+    const drinkers = guests * drinkerPct;
+    const drinks = hours <= 0 ? 0 : drinkers * (firstHour + Math.max(0, hours - 1) * perHour);
+    const up = (x) => Math.ceil(x - 1e-9);
+    const beer = up(drinks * beerPct), wine = up(drinks * winePct / 5), liquor = up(drinks * liquorPct / 16), champagne = toast ? up(guests / 6) : 0;
+    return { drinks, beer, beerCases: up(beer / 24), wine, wineCases: up(wine / 12), liquor, champagne, mixOK: Math.abs(beerPct + winePct + liquorPct - 1) < 5e-5 };
+  }
+  // Savings plan: what's left to save / months (and per week = per month x 12 / 52).
+  function weddingSavings(p) {
+    const { cost, saved, gifts, months } = p;
+    const left = Math.max(0, cost - saved - gifts);
+    const perMonth = months > 0 ? left / months : null;
+    return { left, perMonth, perWeek: perMonth === null ? null : perMonth * 12 / 52, covered: cost > 0 ? Math.min(1, (saved + gifts) / cost) : null };
+  }
+  // Rent increase: by % or to a new amount.
+  function rentIncrease(p) {
+    const { rent, mode, pct, newRent } = p;
+    const nr = mode === "pct" ? rent * (1 + pct) : newRent;
+    return { newRent: nr, monthly: nr - rent, yearly: (nr - rent) * 12, pct: rent > 0 ? (nr - rent) / rent : null };
+  }
+  // DSCR = NOI / yearly debt service. Max loan at a target DSCR = PV of the payment NOI / target / 12.
+  function dscr(p) {
+    const { noi, loan, rate, years, target } = p;
+    const debt = mortgagePayment(loan, rate, years) * 12;
+    const ratio = debt > 0 ? noi / debt : null;
+    let maxLoan = null;
+    if (target > 0 && noi > 0 && years > 0) { const pm = noi / target / 12, n = Math.round(years * 12), r = rate / 12; maxLoan = r === 0 ? pm * n : pm * (1 - Math.pow(1 + r, -n)) / r; }
+    return { debt, ratio, maxLoan };
+  }
+
+  const api = { num, blank, drawdown, consistency, positionSize, costROI, expectedGuests, weddingCost, weddingBudget, mortgagePayment, yearOneSplit, rentalCashFlow, capRate, weddingAlcohol, weddingSavings, rentIncrease, dscr };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.TF = api;
 
@@ -218,6 +251,49 @@
         + row("Cash-on-cash return", r.coc === null ? "-" : pctf(r.coc)) + row("Debt coverage (NOI / mortgage)", r.dscr === null ? "-" : r.dscr.toFixed(2) + "x")
         + `<p class="note">First 12 months of the loan: ${usd(r.interest)} interest (a deductible expense, Schedule E line 12) and ${usd(r.principal)} principal (not an expense).</p>`
         + (r.cashFlow < 0 ? `<p class="note">Negative cash flow: you'd add about ${m(-r.cashFlow)} a month from your own pocket.</p>` : ""));
+    },
+    alcohol() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const p = { guests: g("al-guests"), drinkerPct: g("al-drink") / 100, hours: g("al-hours"), firstHour: g("al-first"), perHour: g("al-per"),
+                  beerPct: g("al-beer") / 100, winePct: g("al-wine") / 100, liquorPct: g("al-liq") / 100, toast: $("al-toast").value === "yes" };
+      if (Object.values(p).some((x) => typeof x === "number" && (!Number.isFinite(x) || x < 0)) || p.guests <= 0) return out("al-out", need("Enter your guest count and hours (positive numbers)."));
+      const r = weddingAlcohol(p), cost = { beer: g("al-pbeer"), wine: g("al-pwine"), liq: g("al-pliq"), ch: g("al-pch") };
+      const total = r.beer * cost.beer + r.wine * cost.wine + r.liquor * cost.liq + r.champagne * cost.ch;
+      out("al-out", row("Drinks to plan for", Math.ceil(r.drinks - 1e-9).toLocaleString("en-US"))
+        + row("Beer (cans / bottles)", `${r.beer} <small class="hint">(${r.beerCases} cases of 24)</small>`)
+        + row("Wine (750 ml bottles)", `${r.wine} <small class="hint">(${r.wineCases} cases of 12)</small>`)
+        + row("Liquor (750 ml bottles)", String(r.liquor)) + (p.toast ? row("Champagne for the toast (bottles)", String(r.champagne)) : "")
+        + (total > 0 ? row("Estimated cost", usd(total)) : "")
+        + (r.mixOK ? "" : `<p class="note">Your beer + wine + liquor % add up to ${pctf(p.beerPct + p.winePct + p.liquorPct)}, not 100%.</p>`)
+        + `<p class="note">Rounded up to whole bottles. Ask your venue about returns for unopened bottles.</p>`);
+    },
+    savings() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const p = { cost: g("sv-cost"), saved: g("sv-saved"), gifts: g("sv-gifts"), months: g("sv-months") };
+      if (Object.values(p).some((x) => !Number.isFinite(x) || x < 0) || p.cost <= 0 || p.months <= 0) return out("sv-out", need("Enter the wedding cost and months to go (positive numbers)."));
+      const r = weddingSavings(p);
+      out("sv-out", row("Still to save", usd(r.left)) + row("Save each month", usd(r.perMonth)) + row("Or each week", usd(r.perWeek))
+        + row("Covered so far (saved + family help)", pctf(r.covered)) + (r.left === 0 ? `<p class="note">You've already got it covered.</p>` : ""));
+    },
+    rentinc() {
+      const pctMode = $("ri-mode").value === "pct"; $("ri-pct-wrap").hidden = !pctMode; $("ri-new-wrap").hidden = pctMode;
+      const p = { rent: val("ri-rent"), mode: pctMode ? "pct" : "new", pct: val("ri-pct") / 100, newRent: val("ri-new") };
+      if (!Number.isFinite(p.rent) || p.rent <= 0 || (pctMode ? !Number.isFinite(p.pct) : !Number.isFinite(p.newRent) || p.newRent < 0)) return out("ri-out", need("Enter the current rent and the increase."));
+      const r = rentIncrease(p);
+      out("ri-out", row("New monthly rent", usd(r.newRent)) + row("Change per month", usd(r.monthly)) + row("Change per year", usd(r.yearly)) + row("Increase", pctf(r.pct)));
+    },
+    dscr() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const noiMode = $("ds-mode").value === "noi"; $("ds-noi-wrap").hidden = !noiMode; $("ds-calc-wrap").hidden = noiMode;
+      const noi = noiMode ? g("ds-noi") : g("ds-rent") * 12 - g("ds-opex");
+      const p = { noi, loan: g("ds-loan"), rate: g("ds-rate") / 100, years: g("ds-years"), target: g("ds-target") };
+      if ([p.loan, p.rate, p.years, p.target].some((x) => !Number.isFinite(x) || x < 0) || !Number.isFinite(noi) || p.loan <= 0 || p.years <= 0) return out("ds-out", need("Enter the NOI (or rent and expenses) and the loan."));
+      const r = dscr(p);
+      const tag = r.ratio === null ? "-" : r.ratio >= 1.25 ? "OK" : r.ratio >= 1 ? "LOW ROOM" : "BELOW 1";
+      out("ds-out", row("Net operating income (year)", usd(noi)) + row("Mortgage payments (year)", usd(r.debt))
+        + `<div class="r"><span>DSCR</span><b>${r.ratio === null ? "-" : r.ratio.toFixed(2) + "x"} ${tag === "-" ? "" : `<span class="pill ${tag === "OK" ? "ok" : tag === "LOW ROOM" ? "warn" : "bad"}">${tag === "LOW ROOM" ? "TIGHT" : tag}</span>`}</b></div>`
+        + (r.maxLoan !== null ? row(`Largest loan at ${p.target.toFixed(2)}x`, usd(r.maxLoan)) : "")
+        + (r.ratio !== null && r.ratio < 1 ? `<p class="note">Below 1.00x the rent doesn't cover the mortgage.</p>` : ""));
     },
     cap() {
       const g = (id) => (blank($(id).value) ? 0 : val(id));
