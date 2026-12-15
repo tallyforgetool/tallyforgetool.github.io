@@ -53,7 +53,67 @@
     return { spent, net, roi: spent > 0 ? net / spent : null, breakEven: Math.max(0, spent - payouts) };
   }
 
-  const api = { num, blank, drawdown, consistency, positionSize, costROI };
+  // ---------- Wedding (same rules as the Wedding Budget Tracker) ----------
+  // Expected guests = planned count, or YES + PENDING x attendance %, rounded (tracker Setup C20).
+  function expectedGuests(p) {
+    const { mode, planned, yes, pending, attendance } = p;
+    return mode === "rsvp" ? Math.round(yes + pending * attendance) : planned;
+  }
+  // Per-guest costs scale with the guest count; fixed costs don't. Tracker vendor total = ROUND((per guest x guests + flat) x (1 + tax/service), 2).
+  function weddingCost(p) {
+    const { guests, perGuest, taxPct, fixed, extra, budget } = p;
+    const varPer = perGuest * (1 + taxPct);                       // one more guest, incl. tax + service
+    const variable = Math.round(perGuest * guests * (1 + taxPct) * 100 + 1e-7) / 100;
+    const total = variable + fixed;
+    const plusN = Math.round(perGuest * (guests + extra) * (1 + taxPct) * 100 + 1e-7) / 100 - variable;
+    const perHead = guests > 0 ? total / guests : null;
+    let maxGuests = null;
+    if (Number.isFinite(budget) && budget > 0) maxGuests = varPer > 0 ? Math.max(0, Math.floor((budget - fixed) / varPer + 1e-9)) : (fixed <= budget ? Infinity : 0);
+    return { varPer, variable, total, plusN, perHead, maxGuests };
+  }
+  // Budget split: category budget = % x (total - contingency) (tracker Budget col C).
+  function weddingBudget(p) {
+    const { total, contPct, pcts, guests } = p;
+    const cont = total * contPct, split = total - cont;
+    const amounts = pcts.map((x) => x * split);
+    const sumPct = pcts.reduce((a, b) => a + b, 0);
+    return { cont, split, amounts, sumPct, pctOK: Math.abs(sumPct - 1) < 5e-5, perGuest: guests > 0 ? total / guests : null };
+  }
+
+  // ---------- Rental (same rules as the Rental Property Tracker) ----------
+  // Monthly principal + interest. rate = yearly %, as a decimal.
+  function mortgagePayment(loan, rate, years) {
+    const n = Math.round(years * 12), r = rate / 12;
+    if (loan <= 0 || n <= 0) return 0;
+    return r === 0 ? loan / n : loan * r / (1 - Math.pow(1 + r, -n));
+  }
+  // First-12-months interest vs principal (Schedule E: interest = line 12, principal is not an expense).
+  function yearOneSplit(loan, rate, years) {
+    const pmt = mortgagePayment(loan, rate, years), r = rate / 12, n = Math.round(years * 12);
+    let bal = loan, interest = 0, principal = 0;
+    for (let m = 0; m < Math.min(12, n); m++) { const i = bal * r, pr = Math.min(bal, pmt - i); interest += i; principal += pr; bal -= pr; }
+    return { pmt, interest, principal, balance: bal };
+  }
+  // NOI = rent collected - operating expenses (no interest, principal or improvements).
+  // Cash flow = NOI - interest - principal - capital improvements (reserve). Cap rate = NOI / price. Cash-on-cash = cash flow / cash invested.
+  function rentalCashFlow(p) {
+    const { price, downPct, closing, rehab, rate, years, rent, otherIncome, vacancyPct, taxYr, insYr, hoa, utilities, maintPct, mgmtPct, capexPct, otherExp } = p;
+    const loan = price * (1 - downPct), cash = price * downPct + closing + rehab;
+    const gross = (rent + otherIncome) * 12, vacancy = gross * vacancyPct, income = gross - vacancy;
+    const opex = taxYr + insYr + (hoa + utilities + otherExp) * 12 + income * (maintPct + mgmtPct);
+    const noi = income - opex, y1 = yearOneSplit(loan, rate, years), debt = y1.interest + y1.principal;
+    const capex = income * capexPct, cashFlow = noi - debt - capex;
+    return { loan, cash, gross, vacancy, income, opex, noi, pmt: y1.pmt, interest: y1.interest, principal: y1.principal, debt, capex, cashFlow,
+             capRate: price > 0 ? noi / price : null, coc: cash > 0 ? cashFlow / cash : null, dscr: debt > 0 ? noi / debt : null };
+  }
+  function capRate(p) {
+    const { price, rentYr, opexYr, debtYr, improvYr, cash, targetCap } = p;
+    const noi = rentYr - opexYr, cashFlow = noi - debtYr - improvYr;
+    return { noi, cashFlow, cap: price > 0 ? noi / price : null, coc: cash > 0 ? cashFlow / cash : null,
+             priceAtTarget: targetCap > 0 && noi > 0 ? noi / targetCap : null };
+  }
+
+  const api = { num, blank, drawdown, consistency, positionSize, costROI, expectedGuests, weddingCost, weddingBudget, mortgagePayment, yearOneSplit, rentalCashFlow, capRate };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.TF = api;
 
@@ -109,6 +169,64 @@
       const r = costROI(p);
       out("co-out", row("Total spent", usd(r.spent)) + row("Payouts received", usd(p.payouts)) + row("Net cash", usd(r.net))
         + row("Return on what you spent", r.roi === null ? "-" : pctf(r.roi)) + (r.breakEven > 0 ? row("Payouts still needed to break even", usd(r.breakEven)) : ""));
+    },
+    wcost() {
+      const rsvp = $("wc-mode").value === "rsvp";
+      $("wc-planned-wrap").hidden = rsvp; $("wc-rsvp-wrap").hidden = !rsvp;
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const guests = expectedGuests({ mode: rsvp ? "rsvp" : "planned", planned: g("wc-planned"), yes: g("wc-yes"), pending: g("wc-pending"), attendance: g("wc-att") / 100 });
+      const perGuest = g("wc-cater") + g("wc-bar") + g("wc-rent") + g("wc-pgother");
+      const p = { guests, perGuest, taxPct: g("wc-tax") / 100, fixed: g("wc-fixed"), extra: g("wc-extra"), budget: blank($("wc-budget").value) ? NaN : val("wc-budget") };
+      if ([guests, perGuest, p.taxPct, p.fixed, p.extra].some((x) => !Number.isFinite(x) || x < 0) || guests <= 0) return out("wc-out", need("Enter your guest count and costs (positive numbers)."));
+      const r = weddingCost(p);
+      let h = (rsvp ? row("Expected guests (YES + pending x attendance)", String(guests)) : row("Guests", String(guests)))
+        + row("Each extra guest costs (incl. tax + service)", usd(r.varPer)) + row("Per-guest costs, all guests", usd(r.variable)) + row("Fixed costs", usd(p.fixed))
+        + row("Total wedding cost", usd(r.total)) + row("Cost per guest", usd(r.perHead))
+        + row(`${p.extra} more guest${p.extra === 1 ? "" : "s"} would add`, usd(r.plusN)) + row(`${p.extra} fewer guest${p.extra === 1 ? "" : "s"} would save`, usd(r.variable - (Math.round(perGuest * Math.max(0, guests - p.extra) * (1 + p.taxPct) * 100 + 1e-7) / 100)));
+      if (r.maxGuests !== null) h += r.maxGuests === Infinity ? `<p class="note">With no per-guest costs, the guest count doesn't change the total.</p>`
+        : `<p class="note">${r.maxGuests > 0 ? `Your ${usd(p.budget)} budget covers up to <b>${r.maxGuests}</b> guests at these prices.` : `Your fixed costs alone are over the ${usd(p.budget)} budget.`}</p>`;
+      out("wc-out", h);
+    },
+    wbudget() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const n = document.querySelectorAll("[data-cat]").length, pcts = [];
+      for (let i = 0; i < n; i++) pcts.push(g("wb-p" + i) / 100);
+      const p = { total: g("wb-total"), contPct: g("wb-cont") / 100, pcts, guests: g("wb-guests") };
+      if ([p.total, p.contPct, p.guests, ...pcts].some((x) => !Number.isFinite(x) || x < 0) || p.contPct >= 1) return out("wb-out", need("Use positive numbers, and a contingency under 100%."));
+      const r = weddingBudget(p);
+      let h = row("Total budget", usd(p.total)) + row("Contingency (kept aside)", usd(r.cont)) + row("Budget to split", usd(r.split))
+        + (r.perGuest !== null ? row("Budget per guest", usd(r.perGuest)) : "")
+        + `<div class="r"><span>Category % total: ${pctf(r.sumPct)}</span>${pill(r.pctOK ? "OK" : "% NOT 100")}</div>`;
+      document.querySelectorAll("[data-cat]").forEach((el, i) => { h += row(el.dataset.cat + ` <small class="hint">${pctf(pcts[i])}</small>`, usd(r.amounts[i])); });
+      out("wb-out", h);
+    },
+    rental() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id)), pc = (id) => g(id) / 100;
+      const p = { price: g("rc-price"), downPct: pc("rc-down"), closing: g("rc-closing"), rehab: g("rc-rehab"), rate: pc("rc-rate"), years: g("rc-years"),
+                  rent: g("rc-rent"), otherIncome: g("rc-oinc"), vacancyPct: pc("rc-vac"), taxYr: g("rc-tax"), insYr: g("rc-ins"), hoa: g("rc-hoa"), utilities: g("rc-util"),
+                  maintPct: pc("rc-maint"), mgmtPct: pc("rc-mgmt"), capexPct: pc("rc-capex"), otherExp: g("rc-oexp") };
+      if (Object.values(p).some((x) => !Number.isFinite(x) || x < 0) || p.price <= 0 || p.rent <= 0 || p.downPct > 1 || p.vacancyPct > 1) return out("rc-out", need("Enter the price and rent, and use positive numbers (percents 0-100)."));
+      if (p.downPct < 1 && p.years <= 0) return out("rc-out", need("Enter the loan term in years."));
+      const r = rentalCashFlow(p), m = (v) => usd(v / 12);
+      const r3 = (k, mo, yr, neg) => `<div class="r3"><span>${k}</span><b>${neg ? "-" : ""}${usd(mo)}</b><b>${neg ? "-" : ""}${usd(yr)}</b></div>`;
+      out("rc-out", `<div class="r3 hint"><span></span><span>Month</span><span>Year</span></div>`
+        + r3("Rent + other income", r.gross / 12, r.gross) + r3("Vacancy", r.vacancy / 12, r.vacancy, true)
+        + r3("Operating expenses", r.opex / 12, r.opex, true) + r3("<b>Net operating income (NOI)</b>", r.noi / 12, r.noi)
+        + r3("Mortgage (principal + interest)", r.pmt, r.debt, true) + r3("Capital improvement reserve", r.capex / 12, r.capex, true)
+        + r3("<b>Cash flow</b>", r.cashFlow / 12, r.cashFlow)
+        + row("Cap rate (NOI / price)", r.capRate === null ? "-" : pctf(r.capRate)) + row("Cash invested (down + closing + rehab)", usd(r.cash))
+        + row("Cash-on-cash return", r.coc === null ? "-" : pctf(r.coc)) + row("Debt coverage (NOI / mortgage)", r.dscr === null ? "-" : r.dscr.toFixed(2) + "x")
+        + `<p class="note">First 12 months of the loan: ${usd(r.interest)} interest (a deductible expense, Schedule E line 12) and ${usd(r.principal)} principal (not an expense).</p>`
+        + (r.cashFlow < 0 ? `<p class="note">Negative cash flow: you'd add about ${m(-r.cashFlow)} a month from your own pocket.</p>` : ""));
+    },
+    cap() {
+      const g = (id) => (blank($(id).value) ? 0 : val(id));
+      const p = { price: g("cp-price"), rentYr: g("cp-rent"), opexYr: g("cp-opex"), debtYr: g("cp-debt"), improvYr: g("cp-improv"), cash: g("cp-cash"), targetCap: g("cp-target") / 100 };
+      if (Object.values(p).some((x) => !Number.isFinite(x) || x < 0) || p.price <= 0) return out("cp-out", need("Enter the price and yearly numbers (positive numbers)."));
+      const r = capRate(p);
+      out("cp-out", row("Net operating income (NOI)", usd(r.noi)) + row("Cap rate", r.cap === null ? "-" : pctf(r.cap))
+        + row("Cash flow (after mortgage + improvements)", usd(r.cashFlow)) + row("Cash-on-cash return", r.coc === null ? "-" : pctf(r.coc))
+        + (r.priceAtTarget !== null ? row(`Price at your target cap rate (${pctf(p.targetCap)})`, usd(r.priceAtTarget)) : ""));
     },
   };
   document.addEventListener("DOMContentLoaded", () => {
